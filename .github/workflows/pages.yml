@@ -1,0 +1,130 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Web Game
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Package .love
+        run: |
+          python3 - <<'PY'
+          import os, zipfile
+
+          include_dirs = ["assets", "data", "module", "scene", "Zenitha"]
+          include_files = ["conf.lua", "main.lua", "version.lua"]
+
+          count = 0
+          with zipfile.ZipFile("zenith-typer.love", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for fn in include_files:
+                  zf.write(fn, fn)
+                  count += 1
+              for d in include_dirs:
+                  for root, dirs, files in os.walk(d):
+                      dirs[:] = [x for x in sorted(dirs) if x not in (".git", "__pycache__")]
+                      for fn in sorted(files):
+                          if fn in (".DS_Store", ".gitignore", ".gitmodules"):
+                              continue
+                          full = os.path.join(root, fn)
+                          zf.write(full, os.path.relpath(full, "."))
+                          count += 1
+          print(f"Packed {count} files into zenith-typer.love")
+          PY
+
+      - name: Build web bundle with love.js
+        env:
+          LOVEJS_API_PLAYER_BASE_URL: https://raw.githubusercontent.com/MrcSnm/Love.js-Api-Player/refs/heads/master
+        run: |
+          set -euo pipefail
+          npx --yes love.js zenith-typer.love dist -t "Zenith Typer" -m 268435456 -c
+          cp .github/build/web-compat/release/favicon.ico dist/favicon.ico
+
+          cd dist
+          python3 - <<'PY'
+          import re
+
+          with open("index.html", "r", encoding="utf-8") as f:
+              html = f.read()
+
+          # Remove default love.js theme stylesheet / background
+          html = re.sub(r'<link[^>]*href=["\'][^"\']*love\.css["\'][^>]*>\s*', '', html, flags=re.IGNORECASE)
+          # Preserve Zenitha spacebar handling
+          html = html.replace('32, 37, 38, 39, 40', '37, 38, 39, 40')
+
+          clean_head = """  <link rel="icon" type="image/x-icon" href="favicon.ico">
+            <script src="consolewrapper.js"></script>
+            <script src="webdb.js"></script>
+            <style>
+              html, body {
+                margin: 0;
+                padding: 0;
+                background: #000;
+              }
+              h1, footer, p {
+                display: none;
+              }
+              #canvas, #loadingCanvas {
+                border: 0;
+                outline: none;
+              }
+            </style>
+          </head>"""
+
+          assert re.search(r'</head>', html, flags=re.IGNORECASE), "Missing </head> in index.html"
+          html = re.sub(r'</head>', lambda _: clean_head, html, count=1, flags=re.IGNORECASE)
+
+          with open("index.html", "w", encoding="utf-8") as f:
+              f.write(html)
+          print("Patched dist/index.html to remove theme background.")
+          PY
+          curl -fsSL -O "$LOVEJS_API_PLAYER_BASE_URL/consolewrapper.js"
+          curl -fsSL -O "$LOVEJS_API_PLAYER_BASE_URL/globalizeFS.js"
+          curl -fsSL -O "$LOVEJS_API_PLAYER_BASE_URL/webdb.js"
+          node globalizeFS.js
+          rm globalizeFS.js
+          ls -lh
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    runs-on: ubuntu-latest
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

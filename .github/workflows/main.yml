@@ -1,0 +1,286 @@
+name: Build Zenith Typer
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  LOVE_VERSION: '11.5'
+
+jobs:
+  build-core:
+    name: Build .love & Validate
+    runs-on: ubuntu-latest
+    outputs:
+      version-str: ${{ steps.meta.outputs.version-str }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install LuaJIT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y luajit
+
+      - name: Validate Lua bytecode
+        run: |
+          set -euo pipefail
+          for f in conf.lua main.lua version.lua; do
+            luajit -bl "$f" > /dev/null
+          done
+          while IFS= read -r -d '' f; do
+            luajit -bl "$f" > /dev/null
+          done < <(find data module scene -name '*.lua' -print0 | sort -z)
+          echo "All Lua files passed luajit -bl."
+
+      - name: Extract app version
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import os, re
+          with open("version.lua", encoding="utf-8") as f:
+              txt = f.read()
+          m = re.search(r'\["verStr"\]\s*=\s*"([^"]+)"', txt)
+          ver = m.group(1) if m else "1.0.0"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version-str={ver}\n")
+          print(f"Detected version: {ver}")
+          PY
+
+      - name: Package build/zenith-typer.love
+        run: |
+          python3 - <<'PY'
+          import os, zipfile
+
+          out_path = os.path.join("build", "zenith-typer.love")
+          os.makedirs("build", exist_ok=True)
+          include_dirs = ["assets", "data", "module", "scene", "Zenitha"]
+          include_files = ["conf.lua", "main.lua", "version.lua"]
+
+          count = 0
+          with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for fn in include_files:
+                  zf.write(fn, fn)
+                  count += 1
+              for d in include_dirs:
+                  for root, dirs, files in os.walk(d):
+                      dirs[:] = [x for x in sorted(dirs) if x not in (".git", "__pycache__")]
+                      for fn in sorted(files):
+                          if fn in (".DS_Store", ".gitignore", ".gitmodules"):
+                              continue
+                          full = os.path.join(root, fn)
+                          rel = os.path.relpath(full, ".")
+                          zf.write(full, rel)
+                          count += 1
+          print(f"Packed {count} files into {out_path}")
+          PY
+
+      - name: Upload .love artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zenith-typer-love
+          path: build/zenith-typer.love
+          if-no-files-found: error
+
+  build-linux-appimage:
+    name: Build Linux AppImage (x86_64)
+    runs-on: ubuntu-latest
+    needs: build-core
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download .love artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zenith-typer-love
+          path: build
+
+      - name: Build AppImage
+        run: |
+          set -euo pipefail
+          WORK=/tmp/appimage-build
+          mkdir -p "$WORK/love-extract" "$WORK/appimagetool-extract" build
+
+          curl -fSL -o "$WORK/love-${LOVE_VERSION}-x86_64.AppImage" \
+            "https://github.com/love2d/love/releases/download/${LOVE_VERSION}/love-${LOVE_VERSION}-x86_64.AppImage"
+          curl -fSL -o "$WORK/appimagetool-x86_64.AppImage" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x "$WORK/love-${LOVE_VERSION}-x86_64.AppImage" "$WORK/appimagetool-x86_64.AppImage"
+
+          (cd "$WORK/love-extract" && "$WORK/love-${LOVE_VERSION}-x86_64.AppImage" --appimage-extract > /dev/null)
+          (cd "$WORK/appimagetool-extract" && "$WORK/appimagetool-x86_64.AppImage" --appimage-extract > /dev/null)
+
+          APPDIR="$WORK/ZenithTyper.AppDir"
+          rm -rf "$APPDIR"
+          cp -a "$WORK/love-extract/squashfs-root" "$APPDIR"
+
+          mkdir -p "$APPDIR/bin" "$APPDIR/lib"
+          cat "$APPDIR/bin/love" build/zenith-typer.love > "$APPDIR/bin/zenith-typer"
+          chmod +x "$APPDIR/bin/zenith-typer"
+          rm -f "$APPDIR/bin/love" "$APPDIR/love.desktop" "$APPDIR/love.svg" "$APPDIR/.DirIcon"
+
+          cp .github/build/extraLibs/Linux/libdiscord-rpc.so "$APPDIR/lib/libdiscord-rpc.so"
+          cp .github/build/linux/release/icon.png "$APPDIR/zenith-typer.png"
+          ln -s zenith-typer.png "$APPDIR/.DirIcon"
+
+          cat > "$APPDIR/zenith-typer.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Zenith Typer
+          Comment=Typing adaptation of Zenith Clicker
+          Exec=zenith-typer
+          Icon=zenith-typer
+          Categories=Game;
+          Terminal=false
+          DESKTOP
+
+          cat > "$APPDIR/AppRun" <<'APPRUN'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="${HERE}/lib:${HERE}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          export XDG_DATA_DIRS="${HERE}/usr/share${XDG_DATA_DIRS:+:${XDG_DATA_DIRS}}"
+          exec "${HERE}/bin/zenith-typer" "$@"
+          APPRUN
+          chmod +x "$APPDIR/AppRun"
+
+          ARCH=x86_64 "$WORK/appimagetool-extract/squashfs-root/AppRun" --no-appstream \
+            "$APPDIR" build/zenith-typer-x86_64.AppImage
+          chmod +x build/zenith-typer-x86_64.AppImage
+          ls -lh build/zenith-typer-x86_64.AppImage
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zenith-typer-linux-appimage
+          path: build/zenith-typer-x86_64.AppImage
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
+    runs-on: windows-latest
+    needs: build-core
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            love_zip: love-11.5-win64.zip
+            discord_dir: Windows_x64
+          - arch: x86
+            love_zip: love-11.5-win32.zip
+            discord_dir: Windows_x86
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download .love artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zenith-typer-love
+          path: build
+
+      - name: Build Windows portable zip
+        shell: pwsh
+        env:
+          VERSION_STR: ${{ needs.build-core.outputs.version-str }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
+          $loveZip = "$env:RUNNER_TEMP\${{ matrix.love_zip }}"
+          $loveExtract = "$env:RUNNER_TEMP\love-extract"
+          $rcedit = "$env:RUNNER_TEMP\rcedit-x64.exe"
+          $distDir = Join-Path $PWD "dist\ZenithTyper"
+          $outZip = Join-Path $PWD "build\zenith-typer-windows-${{ matrix.arch }}.zip"
+
+          Invoke-WebRequest -Uri "https://github.com/love2d/love/releases/download/$env:LOVE_VERSION/${{ matrix.love_zip }}" -OutFile $loveZip
+          Expand-Archive -Path $loveZip -DestinationPath $loveExtract -Force
+          $loveDir = (Get-ChildItem -Path $loveExtract -Directory | Select-Object -First 1).FullName
+
+          Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile $rcedit
+          $fileVer = "$env:VERSION_STR.0"
+          $loveExe = Join-Path $loveDir "love.exe"
+          $iconPath = Join-Path $PWD ".github\build\windows\release\icon.ico"
+
+          & $rcedit $loveExe `
+            --set-icon $iconPath `
+            --set-version-string ProductName "Zenith Typer" `
+            --set-version-string FileDescription "Zenith Typer" `
+            --set-file-version $fileVer `
+            --set-product-version $fileVer
+          if ($LASTEXITCODE -ne 0) {
+            throw "rcedit failed with exit code $LASTEXITCODE"
+          }
+
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+          $fusedExe = Join-Path $distDir "ZenithTyper.exe"
+          $lovePkg = Join-Path $PWD "build\zenith-typer.love"
+
+          $outStream = [System.IO.File]::OpenWrite($fusedExe)
+          try {
+            foreach ($part in @($loveExe, $lovePkg)) {
+              $inStream = [System.IO.File]::OpenRead($part)
+              try {
+                $inStream.CopyTo($outStream)
+              } finally {
+                $inStream.Dispose()
+              }
+            }
+          } finally {
+            $outStream.Dispose()
+          }
+
+          Copy-Item -Path (Join-Path $loveDir "*.dll") -Destination $distDir -Force
+          $licenseFile = Join-Path $loveDir "license.txt"
+          if (Test-Path $licenseFile) {
+            Copy-Item -Path $licenseFile -Destination $distDir -Force
+          }
+          $discordDll = Join-Path $PWD ".github\build\extraLibs\${{ matrix.discord_dir }}\discord-rpc.dll"
+          Copy-Item -Path $discordDll -Destination $distDir -Force
+
+          Compress-Archive -Path $distDir -DestinationPath $outZip -Force
+          Get-Item $outZip | Select-Object Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zenith-typer-windows-${{ matrix.arch }}
+          path: build/zenith-typer-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-core, build-linux-appimage, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: List release artifacts
+        run: ls -lh release/
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --generate-notes --title "Zenith Typer $TAG"
+          fi
